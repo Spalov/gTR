@@ -72,7 +72,7 @@ def test_unicode_display_marker_file_parts_and_document_attributes(tmp_path, pro
     for item in bundle.data["media"]:
         offline_result(api.upload_media_traced("target", 123, item, bundle.media_path(item), stage))
     assert client.files == [x["wire_name"] for x in bundle.data["media"]]
-    for item, request in zip(bundle.data["media"], client.wire):
+    for item, request in zip(bundle.data["media"], client.wire, strict=True):
         assert request.file_name == request.media.file.name == item["wire_name"]
         assert request.media.attributes[0].file_name == item["display_name"]
         assert isinstance(request.media, types.InputMediaUploadedDocument)

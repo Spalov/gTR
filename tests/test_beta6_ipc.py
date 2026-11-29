@@ -1,17 +1,20 @@
 import json
+import sqlite3
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
+from pathlib import Path
 from queue import Queue
 from threading import Thread
 from types import SimpleNamespace
 
+import pytest
 from conftest import message, write_json
 
 from gtr.files import digest
 from gtr.fixtures import _png
-from gtr.ipc import MAX_FRAME, VERSION, Service
+from gtr.ipc import MAX_FRAME, MAX_ID, VERSION, Service
 from gtr.mock_api import offline_result
 from gtr.mtproto import PART_KIB, TelegramAPI
 
@@ -128,6 +131,49 @@ def test_ipc_rejects_duplicate_keys_and_limits_frames():
         worker.stdin.flush()
         assert packets.get(timeout=10)["error"]["code"] == "FRAME_LIMIT"
         assert worker.wait(timeout=10) == 2
+
+
+@pytest.mark.parametrize(
+    ("streamed", "selected"), [(False, False), (True, False), (True, True)],
+    ids=["standard", "streamed", "selected-streamed"],
+)
+@pytest.mark.parametrize(
+    "fields",
+    [{"text": [4]}, {"text": {"text": "unsupported shape"}}, {"file": 42}, {"date": 42}],
+    ids=["wrong-entity", "wrong-text", "wrong-asset", "wrong-date"],
+)
+def test_ipc_malformed_export_fields_leave_no_project(tmp_path, streamed, selected, fields):
+    source = write_json(
+        tmp_path / "export", [message(1, **fields)],
+        padding="A" * 1024**2 if streamed else "",
+    )
+    original = source / "result.json"
+    checksum = digest(original)
+    with service() as (_, _, call, _):
+        call("hello")
+        assert call("archive.analyze", {"source": str(original if selected else source)}) == {"code": "RECOVERY_ERROR"}
+        listing = call("project.list")
+        assert listing["projects"] == []
+    registry = tmp_path / "local-profile/gAssets/gTR/projects"
+    assert not list(registry.iterdir()) and digest(original) == checksum
+
+
+def test_ipc_exact_message_lookup_does_not_return_a_neighbor(tmp_path):
+    source = write_json(tmp_path / "source", [message(1, "First"), message(2, "Highest")])
+    with service() as (_, _, call, _):
+        call("hello")
+        project = call("archive.analyze", {"source": str(source)})["path"]
+        with closing(sqlite3.connect(Path(project) / "history.sqlite")) as db, db:
+            db.execute("UPDATE messages SET id=? WHERE id=2", (MAX_ID,))
+        scope = {"project": project, "chat": 1}
+        first = call("chat.page", {**scope, "limit": 1})
+        assert first["records"][0]["id"] == MAX_ID and first["before"] == MAX_ID
+        exact = call("chat.page", {**scope, "message_id": MAX_ID})
+        assert len(exact["records"]) == 1 and exact["records"][0]["text"] == "Highest" and exact["before"] is None
+        assert call("chat.page", {**scope, "message_id": 2}) == {"records": [], "before": None}
+        assert call("chat.page", {**scope, "chat": 2, "message_id": MAX_ID}) == {"records": [], "before": None}
+        assert call("chat.page", {**scope, "message_id": MAX_ID + 1}) == {"code": "INVALID_PARAMS"}
+        assert call("chat.page", {**scope, "message_id": 1, "before": MAX_ID}) == {"code": "INVALID_PARAMS"}
 
 
 def test_large_file_upload_reports_deadline_and_bytes_through_ipc(monkeypatch):

@@ -18,7 +18,7 @@ from .files import local, safe_parts
 from .i18n import tr
 from .media import KIND_NAMES
 from .media_preview import FFmpegThumbnail, preview
-from .model import RecoveryError
+from .model import Cancelled, RecoveryError
 
 ACTION = {
     "compatible": "Создать совместимую копию",
@@ -124,10 +124,14 @@ class PreviewWorker(QThread):
         self.project, self.entry, self.ffmpeg = project, entry, ffmpeg
 
     def run(self):
+        def progress(_stage, _done, _total):
+            if self.isInterruptionRequested():
+                raise Cancelled()
+
         try:
             path = local(self.project / "source" / "/".join(safe_parts(self.entry["source"])))
             provider = FFmpegThumbnail(self.ffmpeg) if self.ffmpeg else None
-            _, image = preview(path, self.entry.get("sha256"), provider=provider)
+            _, image = preview(path, self.entry.get("sha256"), provider=provider, progress=progress)
             self.picture.emit(image)
         except (OSError, RecoveryError, ValueError):
             self.picture.emit(None)
@@ -295,5 +299,6 @@ class CompatibilityDialog(QDialog):
             worker.finished.disconnect(self.preview_finished)
             worker.finished.connect(worker.deleteLater)
             worker.picture.disconnect(self.show_preview)
+            worker.requestInterruption()
             worker.setParent(self.parent())
         super().done(result)

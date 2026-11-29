@@ -4,15 +4,15 @@ from .archive import snapshot
 from .files import local
 from .media import reference
 from .model import FileInfo, RecoveryError, Snapshot
-from .parser import PAGE, parse
+from .parser import PAGE, page_number, parse
 
 
 def selected_snapshot(source, destination, timezone_name, progress):
-    kind = source.suffix.lower()[1:]
+    kind = "html" if PAGE.fullmatch(source.name) else source.suffix.lower()[1:]
     root = source.parent
     if kind == "html":
         if PAGE.fullmatch(source.name):
-            candidates = [(int(m[1] or 1), local(p)) for p in root.iterdir() if (m := PAGE.fullmatch(p.name))]
+            candidates = [(page_number(m), local(p)) for p in root.iterdir() if (m := PAGE.fullmatch(p.name))]
         else:
             candidates = [(1, source)]
         names = [p.name for _, p in candidates]

@@ -1,10 +1,10 @@
 # Windows x64 build
 
-Each new beta increments BETA_NUMBER in gtr/__init__.py once. A rebuild uses the same number. The app label, archive names, Windows launcher metadata and Python distribution version derive from it.
+Set `STABLE_VERSION` in `gtr/__init__.py` for a stable release. The app label, archive names, Windows executable metadata and Python distribution version derive from it. A rebuild uses the same version.
 
 Use Windows x64, CPython 3.14.10, CMake 3.25 or newer, Visual Studio 2022 Build Tools with C++ and Qt 6.12.0 MSVC2022 x64 with Qt Multimedia. The Python dependencies are pinned in `requirements-win64.txt`. The native shell and launcher do not require .NET.
 
-Use --archives-only for public releases. Publish the complete Windows ZIP with its original filename as a binary asset on the GitHub Release for tag beta-N, using the number set in gtr/__init__.py. The updater verifies the asset's SHA-256 digest via the GitHub Releases API. Maintainers of a fork can set their release repository in gtr/updates.py.
+Use `--archives-only` for the portable release. Attach the complete Windows ZIP with its original filename to the matching GitHub release tag, such as `v1.0.0`. The updater verifies the asset's SHA-256 digest via the GitHub Releases API. Maintainers of a fork can set their release repository in `gtr/updates.py`.
 
 ~~~powershell
 py -3.14 -m venv .venv
@@ -14,8 +14,8 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe packaging\build_release.py --archives-only --qt-sdk C:\Qt\6.12.0\msvc2022_64
 .\.venv\Scripts\python.exe packaging\audit_beta6.py
 .\.venv\Scripts\python.exe packaging\smoke_release.py --pytest
-Get-FileHash -Algorithm SHA256 release\gTR-Beta-6-Windows-x64.zip
-Get-FileHash -Algorithm SHA256 release\gTR-Beta-6-source.zip
+Get-FileHash -Algorithm SHA256 release\gTR-1.0.0-Windows-x64.zip
+Get-FileHash -Algorithm SHA256 release\gTR-1.0.0-source.zip
 ~~~
 
 The builder verifies the embedded runtime hash, pinned wheel versions and matching Qt SDK release. Use `--python-embed PATH` with a verified cached archive for an offline build. The build writes both ZIPs and their checksums under `release`. ZIP order and timestamps are normalized. MSVC uses reproducible link settings. A different compiler, dependency binary, zlib version, source line ending or Authenticode timestamp can change the final bytes. Compare checksums after a rebuild on the same toolchain to establish equality.
@@ -30,4 +30,4 @@ Use a publisher certificate issued by a provider trusted by Smart App Control. T
 
 For a signed build, the builder signs the native test executables before CTest. It then checks the actual Windows launcher and background engine using the newly built ZIP and a temporary profile. The ZIP is copied to the output directory after the launch check passes. Set `--output-dir <directory>` to keep a repair build separate from earlier artifacts. `packaging/test_gassets.py` also accepts the signing options for its test executable.
 
-The public Windows bundle requires signing. The gAssets builder starts the signed center with the exact new GSU and verifies an isolated installation before building the combined `gTR-Beta-N-Setup-Windows-x64.exe`. This installer includes both programs. Use `--test` to build a local test kit with an isolated trust key.
+The combined Windows installer requires signing. The gAssets builder starts the signed center with the exact new GSU and verifies an isolated installation before building the combined installer. This installer includes both programs. Use `--test` to build a local test kit with an isolated trust key.

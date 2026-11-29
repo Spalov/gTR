@@ -1,4 +1,7 @@
+import hashlib
+import json
 import subprocess
+import sys
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +14,15 @@ import pytest
 def builder(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packaging"))
     return import_module("build_release")
+
+
+def builder_child(builder, script, *args, optimize=False):
+    utilities = import_module("packaging.utils")
+    directories = (Path(builder.__file__).parent, Path(utilities.__file__).resolve().parents[1])
+    bootstrap = "import sys\nsys.path[:0] = sys.argv[1:3]\ndel sys.argv[1:3]\n"
+    flags = ["-B", "-O"] if optimize else ["-B"]
+    return subprocess.run([sys.executable, *flags, "-c", bootstrap + script, *map(str, directories), *map(str, args)],
+                          capture_output=True, text=True, timeout=30, check=False)
 
 
 def test_native_executables_are_signed_before_ctest(builder, monkeypatch, tmp_path):
@@ -83,3 +95,74 @@ def test_release_checks_bundled_update_center_in_isolation(builder, monkeypatch,
     else:
         bundle.verify_update_center(tmp_path, package)
     assert list(tmp_path.iterdir()) == [package]
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_gsu_audit_checks_payload_with_python_optimizations(builder, tmp_path, matches):
+    release = import_module("gassets_release")
+    portable = tmp_path / "synthetic.zip"
+    expected = b"synthetic content A"
+    payload = expected if matches else b"synthetic content B"
+    with ZipFile(portable, "w") as archive:
+        archive.writestr(f"{builder.NAME}/gTR.exe", expected)
+    with ZipFile(tmp_path / release.GSU_NAME, "w") as archive:
+        archive.writestr("payload/gTR.exe", payload)
+        archive.writestr("manifest.json", json.dumps({"files": [{
+            "path": "gTR.exe", "sha256": hashlib.sha256(expected).hexdigest(), "size": len(expected),
+        }]}))
+        archive.writestr("manifest.sig", bytes(64))
+
+    script = """
+from pathlib import Path
+import sys
+from audit_beta7 import scan_gsu
+
+portable = Path(sys.argv[1])
+matches = sys.argv[2] == "True"
+try:
+    files = scan_gsu(portable.parent, portable, ())
+except ValueError as error:
+    if not matches and str(error) == "GSU payload SHA-256 does not match its manifest":
+        raise SystemExit(0)
+    raise
+if matches and files == 1:
+    raise SystemExit(0)
+raise SystemExit("Invalid GSU payload was accepted by the release audit")
+"""
+    checked = builder_child(builder, script, portable, matches, optimize=True)
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize("damaged_entry", [None, "manifest.sig", "payload/gTR.exe"])
+def test_github_metadata_requires_verified_gsu(builder, tmp_path, damaged_entry):
+    release = import_module("gassets_release")
+    openssl = release.openssl()
+    key = tmp_path / "synthetic-key.pem"
+    release.command(openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", key)
+    public = release.public_blob(openssl, key)
+    portable = tmp_path / "synthetic.zip"
+    with ZipFile(portable, "w") as archive:
+        archive.writestr(f"{builder.NAME}/gTR.exe", b"synthetic executable bytes")
+    valid = tmp_path / "signed.gsu"
+    release.pack(portable, valid, openssl, key, hashlib.sha256(public).hexdigest())
+    selected = valid
+    if damaged_entry:
+        selected = tmp_path / "changed.gsu"
+        with ZipFile(valid) as archive, ZipFile(selected, "w") as changed:
+            for name in archive.namelist():
+                data = archive.read(name)
+                changed.writestr(name, bytes([data[0] ^ 1]) + data[1:] if name == damaged_entry else data)
+
+    output = tmp_path / "metadata"
+    result = builder_child(builder, "from runpy import run_path\nrun_path(sys.argv.pop(1), run_name='__main__')",
+                           release.__file__, "--scratch", tmp_path, "--key-file", key,
+                           "--release-ids", "11", "20", "--tag", "synthetic-test", "--published-at", "2026-11-28T12:00:00Z",
+                           "--package", selected, "--output", output)
+    if damaged_entry:
+        assert result.returncode != 0, "Invalid GSU acquired signed release metadata"
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        metadata = json.loads((output / "gassets-release.json").read_bytes())
+        assert metadata["package"]["sha256"] == release.sha_file(valid)
+        assert len((output / "gassets-release.sig").read_bytes()) == 64

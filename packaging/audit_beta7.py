@@ -26,6 +26,11 @@ CENTER_FILES = {
 }
 
 
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
 def secret_scan(data, patterns):
     lower = data.lower()
     if (any(pattern.lower() in lower for pattern in patterns) or GITHUB_TOKEN.search(data)
@@ -54,22 +59,26 @@ def scan_git(repo, patterns):
 
 def scan_gsu(kit, portable, patterns):
     with ZipFile(portable) as source, ZipFile(kit / GSU_NAME) as gsu:
-        assert gsu.testzip() is None
+        require(gsu.testzip() is None, "GSU CRC check failed")
         manifest = gsu.read("manifest.json")
         secret_scan(manifest, patterns)
         fields = json.loads(manifest)
         entries = fields["files"]
         named = {item["path"]: item for item in entries}
-        assert len(named) == len(entries)
-        assert len(gsu.namelist()) == len(named) + 2
-        assert set(gsu.namelist()) == {"manifest.json", "manifest.sig", *("payload/" + n for n in named)}
-        assert set(source.namelist()) == {NAME + "/" + n for n in named}
-        assert len(gsu.read("manifest.sig")) == 64
+        require(len(named) == len(entries), "Duplicate file in GSU manifest")
+        gsu_names = gsu.namelist()
+        require(len(gsu_names) == len(named) + 2 and
+                set(gsu_names) == {"manifest.json", "manifest.sig", *("payload/" + n for n in named)},
+                "GSU files do not match its manifest")
+        require(set(source.namelist()) == {NAME + "/" + n for n in named}, "Portable ZIP files do not match the GSU")
+        require(len(gsu.read("manifest.sig")) == 64, "Invalid GSU signature length")
         for path, entry in named.items():
-            assert gsu.getinfo("payload/" + path).file_size == source.getinfo(NAME + "/" + path).file_size == entry["size"]
+            require(gsu.getinfo("payload/" + path).file_size == source.getinfo(NAME + "/" + path).file_size == entry["size"],
+                    "GSU payload size does not match its manifest")
             for archive, name in ((gsu, "payload/" + path), (source, NAME + "/" + path)):
                 with archive.open(name) as stream:
-                    assert hashlib.file_digest(stream, "sha256").hexdigest() == entry["sha256"]
+                    require(hashlib.file_digest(stream, "sha256").hexdigest() == entry["sha256"],
+                            "GSU payload SHA-256 does not match its manifest")
     return len(named)
 
 
@@ -85,15 +94,17 @@ def main():
     expected = (kit / f"{NAME}-SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
     for line in expected:
         digest, name = line.split("  ", 1)
-        assert "/" not in name and "\\" not in name
-        assert sha_file(kit / name) == digest
+        require(bool(name) and name not in {".", ".."} and not any(mark in name for mark in "/\\:"),
+                "Invalid path in checksum file")
+        require(sha_file(kit / name) == digest, "Artifact checksum does not match")
 
     portable = kit / f"{NAME}-Windows-x64.zip"
     print(f"Windows archive: {audit(portable, False, marks)} entries")
     print(f"Source archive: {audit(kit / f'{NAME}-source.zip', True, marks)} entries")
     print(f"GSU payload: {scan_gsu(kit, portable, marks)} files match ZIP and manifest")
     with ZipFile(kit / "gAssets-UpdateCenter-Windows-x64.zip") as center:
-        assert center.testzip() is None and set(center.namelist()) == CENTER_FILES
+        require(center.testzip() is None and len(center.namelist()) == len(CENTER_FILES) and
+                set(center.namelist()) == CENTER_FILES, "Invalid gAssets ZIP contents")
         for name in CENTER_FILES:
             secret_scan(center.read(name), marks)
     setup = kit / SETUP_NAME
@@ -101,11 +112,11 @@ def main():
         setup = kit / "gAssets-Setup-Windows-x64.exe"
     secret_scan(setup.read_bytes(), marks)
     meta = json.loads((kit / "gassets-release.json").read_bytes())
-    assert meta["package"]["sha256"] == sha_file(kit / GSU_NAME)
-    assert meta["package"]["size_bytes"] == (kit / GSU_NAME).stat().st_size
+    require(meta["package"]["sha256"] == sha_file(kit / GSU_NAME), "Release metadata GSU hash does not match")
+    require(meta["package"]["size_bytes"] == (kit / GSU_NAME).stat().st_size, "Release metadata GSU size does not match")
     for file in ("gassets-release", "gassets-catalog"):
         secret_scan((kit / (file + ".json")).read_bytes(), marks)
-        assert len((kit / (file + ".sig")).read_bytes()) == 64
+        require(len((kit / (file + ".sig")).read_bytes()) == 64, "Invalid release or catalog signature length")
     if args.git:
         print(f"Local Git history: {scan_git(args.git, marks)} blobs")
     print("Checked SHA-256, file boundaries, matching payload and private-data markers.")

@@ -194,6 +194,54 @@ internal static class GauTests
             gau.Recover(product);
             Require(gau.Installed(product, true).Version.Fix == 1, "recovered version");
         });
+        Test("commit and recovery preserve unmanaged files added to a backup", () =>
+        {
+            var directory = gau.ProgramRoot(product);
+            var marker = Path.Combine(directory, "previous", "synthetic-notes.txt");
+            bool rejected = false;
+            try
+            {
+                gau.Install(product, newer, null, token, _ =>
+                {
+                    File.WriteAllText(marker, "unmanaged test file");
+                    return true;
+                });
+            }
+            catch (UpdateError error) when (error.Code == "UNMANAGED_FILES") { rejected = true; }
+
+            Require(File.Exists(marker) && File.ReadAllText(marker) == "unmanaged test file", "commit removed unmanaged file");
+            Require(rejected, "commit reported success with unmanaged files");
+            Fails("UNMANAGED_FILES", () => gau.Recover(product));
+            Require(File.ReadAllText(marker) == "unmanaged test file", "recovery removed unmanaged file");
+            File.Delete(marker);
+            gau.Recover(product);
+            Require(gau.Installed(product, true).Version.Number == 10, "verified version remained active");
+            Require(new InstallRecord(Path.Combine(directory, "previous"), product, publisher, true).Version.Fix == 1,
+                "previous version retained for rollback");
+        });
+        Test("recovery finishes retirement after partial removal of signed metadata", () =>
+        {
+            var directory = gau.ProgramRoot(product);
+            var transaction = Path.Combine(state, "transactions", product.Id + ".json");
+            var previous = Path.Combine(directory, "previous");
+            var marker = Path.Combine(previous, "synthetic-notes.txt");
+            Fails("UNMANAGED_FILES", () => gau.Install(product, newer, null, token, _ =>
+            {
+                File.WriteAllText(marker, "unmanaged test file");
+                return true;
+            }));
+            File.Delete(Path.Combine(previous, "gTR.exe"));
+            File.Delete(Path.Combine(previous, ".gassets-manifest.sig"));
+            Locations.Atomic(transaction,
+                Json.Write(Obj("phase", "RETIRING_PREVIOUS", "had_current", true, "operation", "REPAIR", "root", directory)));
+
+            Fails("UNMANAGED_FILES", () => gau.Recover(product));
+            Require(File.ReadAllText(marker) == "unmanaged test file" && File.Exists(transaction), "pending file and journal preserved");
+            File.Delete(marker);
+            gau.Recover(product);
+            Require(!File.Exists(transaction) && gau.Installed(product, true).Version.Number == 10, "recovered commit");
+            Require(new InstallRecord(previous, product, publisher, true).Version.Number == 10, "backup still valid");
+        });
         Test("uninstall preserves user files and monotonic guard", () =>
         {
             gau.Uninstall(product);
@@ -275,6 +323,33 @@ internal static class GauTests
                 asset ? uri.AbsolutePath.EndsWith("/20") ? Response(meta) : Response(signer.SignData(meta))
                 : Response(second) }, Path.Combine(root, "replace"), publisher);
             Require(stale.Check(product, "beta", null, token).Unavailable, "wrong release id");
+        });
+        Test("invalid asset digest cannot hide a valid release", () =>
+        {
+            const string malformedTag = "invalid-digest";
+            var malformedMetadata = Metadata(11, 0, payload, malformedTag, sequence: 2, release: 12, asset: 101);
+            var malformed = Obj("draft", false, "prerelease", true, "id", 12, "tag_name", malformedTag, "assets", new[]
+            {
+                Obj("id", 22, "name", "gassets-release.json"),
+                Obj("id", 23, "name", "gassets-release.sig"),
+                Obj("id", 101, "name", "sample.gsu", "size", payload.Length, "digest", 47),
+            });
+            var valid = new Dictionary<string, object>(row) { ["id"] = 11 };
+            var listings = Json.Write(new[] { malformed, valid });
+            var guarded = new GitHub(new Fake { Respond = (uri, asset, _, __) =>
+            {
+                if (!asset) return Response(listings);
+                switch (Path.GetFileName(uri.AbsolutePath))
+                {
+                    case "20": return Response(meta);
+                    case "21": return Response(signer.SignData(meta));
+                    case "22": return Response(malformedMetadata);
+                    case "23": return Response(signer.SignData(malformedMetadata));
+                    default: throw new Exception("Unexpected mock asset request");
+                }
+            } }, Path.Combine(root, "invalid-digest"), publisher);
+            var result = guarded.Check(product, "beta", null, token);
+            Require(result.Unavailable && result.Release?.AssetId == 100, "valid signed release remains available");
         });
         Test("rate limit defers a second request", () =>
         {

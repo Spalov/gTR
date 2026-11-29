@@ -78,7 +78,7 @@ from .media_queue import (
     clean_cache,
     validate_decisions,
 )
-from .media_queue_ui import CompatibilityDialog, QueueDisplay, media_size
+from .media_queue_ui import CompatibilityDialog, PreviewWorker, QueueDisplay, media_size
 from .mock_api import SCENARIOS, rehearse
 from .model import Cancelled, RecoveryError
 from .owner import app_home
@@ -292,6 +292,8 @@ class Window(QMainWindow):
         self.pending_media_decision = None
         self.media_auto_controls = []
         self.close_pending = False
+        self.close_retry = QTimer(self, singleShot=True, interval=50)
+        self.close_retry.timeout.connect(self.close)
         self.stats = {}
         self.restart_folder = None
         self.downloaded_update = None
@@ -1872,9 +1874,16 @@ class Window(QMainWindow):
                 review(error)
 
     def closeEvent(self, event):
+        self.close_retry.stop()
         if self.worker and self.worker.isRunning():
             self.close_pending = True
             self.stop_job()
+            event.ignore()
+        elif previews := [worker for worker in self.findChildren(PreviewWorker) if worker.isRunning()]:
+            self.close_pending = True
+            for worker in previews:
+                worker.requestInterruption()
+            self.close_retry.start()
             event.ignore()
         elif not self.telegram.shutdown():
             self.close_pending = True

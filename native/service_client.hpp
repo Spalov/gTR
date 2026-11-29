@@ -9,6 +9,7 @@
 
 inline constexpr int protocolVersion = 2;
 inline constexpr qsizetype frameLimit = 1024 * 1024;
+inline constexpr qint64 requestIdLimit = (qint64{1} << 53) - 1;
 
 QByteArray requestFrame(qint64 id, const QString &method, const QJsonObject &params);
 QJsonObject responseFrame(const QByteArray &line);

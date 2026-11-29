@@ -21,12 +21,16 @@ from build_release import (
     PORTABLE_PROGRAMS,
     RELEASE,
     ROOT,
+    STABLE_VERSION,
     Authenticode,
 )
 
 SOURCE = ROOT / "gassets"
 MAX_FILE = 384 * 1024**2
 MAX_EXPANDED = 2 * 1024**3
+MAX_PACKAGE = 768 * 1024**2
+MAX_MANIFEST = 2 * 1024**2
+MAX_ENTRIES = 12_000
 PRODUCT = "gassets.gtr"
 REPO = "Spalov/gTR"
 GSU_NAME = f"{NAME}-Windows-x64.gsu"
@@ -112,7 +116,8 @@ def safe_payload(name):
 
 
 def pack(portable, destination, exe, key, publisher):
-    version = {"channel": "beta", "number": FILE_VERSION[0], "fix": FILE_VERSION[2], "build": sha_file(portable)}
+    version = {"channel": "stable" if STABLE_VERSION else "beta",
+               "number": FILE_VERSION[0], "fix": FILE_VERSION[2], "build": sha_file(portable)}
     total = 0
     files = []
     seen = set()
@@ -128,7 +133,7 @@ def pack(portable, destination, exe, key, publisher):
                 raise ValueError(f"Недопустимое имя или размер файла поставки: {name[:100]}")
             seen.add(name.casefold())
             total += item.file_size
-            if total > MAX_EXPANDED or len(seen) > 11998:
+            if total > MAX_EXPANDED or len(seen) > MAX_ENTRIES - 2:
                 raise ValueError("Поставляемый комплект превышает ограничения GSU 1.")
             with source.open(item) as stream:
                 sha = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -147,6 +152,65 @@ def pack(portable, destination, exe, key, publisher):
         data = json_bytes(manifest)
         out.writestr("manifest.json", data)
         out.writestr("manifest.sig", sign(exe, key, data))
+    return manifest
+
+
+def der_signature(raw):
+    if len(raw) != 64:
+        raise ValueError("Invalid GSU signature length")
+    encoded = bytearray()
+    for component in (raw[:32], raw[32:]):
+        number = component.lstrip(b"\0") or b"\0"
+        if number[0] & 0x80:
+            number = b"\0" + number
+        encoded += bytes((0x02, len(number))) + number
+    return bytes((0x30, len(encoded))) + encoded
+
+
+def verify_release_package(package, stage, exe, key, publisher):
+    if not 22 <= package.stat().st_size <= MAX_PACKAGE:
+        raise ValueError("GSU package size is outside the supported limits")
+    with ZipFile(package) as archive:
+        entries = archive.infolist()
+        names = {info.filename.casefold() for info in entries}
+        if archive.comment or not 3 <= len(entries) <= MAX_ENTRIES or len(names) != len(entries):
+            raise ValueError("Invalid GSU archive directory")
+        if archive.getinfo("manifest.json").file_size > MAX_MANIFEST or archive.getinfo("manifest.sig").file_size != 64:
+            raise ValueError("Invalid GSU manifest or signature size")
+        data = archive.read("manifest.json")
+        signature = stage / "release-manifest.der"
+        signature.write_bytes(der_signature(archive.read("manifest.sig")))
+        public = stage / "release-publisher.pem"
+        public.write_bytes(command(exe, "pkey", "-in", key, "-pubout"))
+        try:
+            command(exe, "dgst", "-sha256", "-verify", public, "-signature", signature, input_bytes=data)
+        except subprocess.CalledProcessError:
+            raise ValueError("GSU manifest signature did not verify") from None
+
+        manifest = json.loads(data)
+        if (manifest["schema_version"] != 1 or manifest["signing_key_id"] != publisher or
+                manifest["product_id"] != PRODUCT or manifest["entry"] != "gTR.exe"):
+            raise ValueError("Unexpected GSU schema, publisher or product")
+        files = manifest["files"]
+        expected = {"manifest.json", "manifest.sig"}
+        total = 0
+        for item in files:
+            name = item["path"]
+            entry = "payload/" + name
+            if not safe_payload(name) or entry.casefold() in expected:
+                raise ValueError("Invalid or duplicate GSU payload path")
+            expected.add(entry.casefold())
+            info = archive.getinfo(entry)
+            if info.file_size != item["size"] or info.file_size > MAX_FILE:
+                raise ValueError("GSU payload size does not match its manifest")
+            total += info.file_size
+            if total > MAX_EXPANDED:
+                raise ValueError("GSU payload exceeds the unpacked size limit")
+            with archive.open(info) as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+                    raise ValueError("GSU payload SHA-256 does not match its manifest")
+        if names != expected or "payload/gtr.exe" not in expected:
+            raise ValueError("GSU archive entries do not match its manifest")
     return manifest
 
 
@@ -335,7 +399,8 @@ def build(args, stage, exe, key, public, signing, portable):
             command_line = subprocess.list2cmdline(signing.sign_command()).replace("$", "$$").replace('"', "$q")
             signing_flags = ["/DUseAuthenticode=1", f"/Sgtrpublisher={command_line} $f"]
         subprocess.run([str(compiler), "/Qp", f"/DOutput={stage}", f"/DInput={stage}",
-                        f"/DVersion={NAME.removeprefix('gTR-Beta-')}", *(["/DLocalTest=1"] if args.test else []),
+                        f"/DVersion={STABLE_VERSION or NAME.removeprefix('gTR-Beta-')}",
+                        *(["/DLocalTest=1"] if args.test else []),
                         *signing_flags, str(SOURCE / "setup.iss")], check=True)
         if signing:
             signing.verify(setup)
@@ -394,14 +459,16 @@ def main():
         if args.release_ids:
             if args.test or not args.tag or args.package is None or not args.published_at or min(args.release_ids) < 1:
                 parser.error("Для GitHub нужны рабочий ключ, --package, --tag, --published-at и реальные идентификаторы.")
-            with ZipFile(args.package) as archive:
-                manifest = json.loads(archive.read("manifest.json"))
-            if manifest["signing_key_id"] != hashlib.sha256(public).hexdigest() or manifest["product_id"] != PRODUCT:
-                raise ValueError("Пакет подписан для другого издателя или продукта.")
             published = datetime.fromisoformat(args.published_at)
             if published.tzinfo is None:
                 parser.error("--published-at должен включать часовой пояс.")
-            info = metadata(args.package, manifest, ids=args.release_ids, tag=args.tag,
+            if not args.package.name.lower().endswith(".gsu") or args.package.stat().st_size > MAX_PACKAGE:
+                parser.error("Укажите GSU в пределах допустимого размера пакета.")
+            frozen_package = stage / "package" / args.package.name
+            frozen_package.parent.mkdir()
+            shutil.copyfile(args.package, frozen_package)
+            manifest = verify_release_package(frozen_package, stage, exe, key, hashlib.sha256(public).hexdigest())
+            info = metadata(frozen_package, manifest, ids=args.release_ids, tag=args.tag,
                             sequence=args.sequence, published=published.astimezone(UTC))
             args.output.mkdir(parents=True, exist_ok=True)
             write_metadata(info, args.output, exe, key)

@@ -4,6 +4,7 @@ import html
 import json
 import re
 from collections import defaultdict
+from contextlib import closing
 from pathlib import PurePosixPath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -25,10 +26,12 @@ from .model import (
 )
 from .structure import enrich, match_secondary_evidence, unicode_text
 
-PAGE = re.compile(r"messages(\d*)\.html$", re.IGNORECASE)
+PAGE = re.compile(r"messages(?:(\d*)\.html|\.html\.(\d+))$", re.IGNORECASE)
 MESSAGE_ID = re.compile(r"message(-?\d+)$")
 REPLY_ID = re.compile(r"#(?:go_to_)?message(-?\d+)$")
 MAX_PAGE = 256 * 1024**2
+EXPORT_STRUCTURE_ERROR = "Не удалось разобрать структуру экспорта Telegram Desktop."
+STRUCTURE_ERRORS = (ValueError, TypeError, KeyError, AttributeError, RecursionError)
 MEDIA_TYPES = {
     "video_file": "video",
     "video_message": "round_video",
@@ -95,6 +98,10 @@ def read_text(snap, name):
         return (snap.root / name).read_text(encoding="utf-8-sig")
     except UnicodeError:
         raise RecoveryError("Страница экспорта содержит недопустимые данные UTF-8.") from None
+
+
+def page_number(match):
+    return int(match[1] or match[2] or 1)
 
 
 def html_content(node):
@@ -201,6 +208,8 @@ def html_assets(body, base, meta):
 
 
 def parse_html(snap, folder, pages, zone, progress):
+    if len({number for number, _ in pages}) != len(pages):
+        raise RecoveryError(EXPORT_STRUCTURE_ERROR)
     chat = Chat("html:" + (folder or "."), folder or "Диалог", pages=len(pages))
     chat.source = min(pages)[1] if pages else ""
     previous, last_page, day = "", 0, ""
@@ -303,15 +312,33 @@ def parse_html(snap, folder, pages, zone, progress):
     return chat
 
 
+def json_string(value):
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise RecoveryError(EXPORT_STRUCTURE_ERROR)
+    return value
+
+
 def json_text(value):
+    if value is None:
+        return "", ""
     if isinstance(value, str):
         value = unicode_text(value)
         return value, html.escape(value).replace("\n", "<br>")
+    if not isinstance(value, list):
+        raise RecoveryError(EXPORT_STRUCTURE_ERROR)
     plain, rich = [], []
-    for entity in value or []:
-        text = unicode_text(entity if isinstance(entity, str) else entity.get("text", ""))
+    for entity in value:
+        if isinstance(entity, str):
+            raw, tag = entity, None
+        elif isinstance(entity, dict):
+            raw = json_string(entity.get("text"))
+            tag = ENTITY.get(json_string(entity.get("type")))
+        else:
+            raise RecoveryError(EXPORT_STRUCTURE_ERROR)
+        text = unicode_text(raw)
         formatted = html.escape(text).replace("\n", "<br>")
-        tag = ENTITY.get(entity.get("type")) if isinstance(entity, dict) else None
         plain.append(text)
         rich.append(f"<{tag}>{formatted}</{tag}>" if tag else formatted)
     return "".join(plain), "".join(rich)
@@ -354,7 +381,7 @@ def json_messages(rows, name, zone, chat, labels, total, progress):
         if offset % 250 == 0:
             progress("parse", offset, total)
         flags = []
-        raw = msg.get("date", "")
+        raw = json_string(msg.get("date"))
         iso = timestamp(raw, msg.get("date_unixtime"), zone, flags)
         plain, rich = json_text(msg.get("text", ""))
         if msg.get("text_entities"):
@@ -374,7 +401,7 @@ def json_messages(rows, name, zone, chat, labels, total, progress):
                     msg.get("media_type"), "document"
                 )
                 size = msg.get(key + "_file_size" if key != "file" else "file_size")
-                assets.append(Asset(kind, msg[key] or "", base, size, msg.get("mime_type", "")))
+                assets.append(Asset(kind, json_string(msg[key]), base, size, json_string(msg.get("mime_type"))))
         if msg.get("contact_information") is not None and "contact_vcard" not in msg:
             assets.append(Asset("contact", "", base, metadata=True))
         if msg.get("location_information") is not None:
@@ -425,26 +452,32 @@ def stream_json(snap, name, zone, progress):
     path = snap.root / name
     header, count, found = {}, 0, False
     labels = defaultdict(set)
-    for key, value in json_fields(path):
-        if key == "messages":
-            if found:
-                raise ValueError("More than one message array")
-            found = True
-        elif key is None:
-            if count % 250 == 0:
-                progress("parse", count, 0)
-            author_label(labels, value)
-            count += 1
-        else:
-            header[key] = value
+    with closing(json_fields(path)) as fields:
+        for key, value in fields:
+            if key == "messages":
+                if found:
+                    raise ValueError("More than one message array")
+                found = True
+            elif key is None:
+                if count % 250 == 0:
+                    progress("parse", count, 0)
+                author_label(labels, value)
+                count += 1
+            else:
+                header[key] = value
     if not found:
         raise RecoveryError("В JSON отсутствует список сообщений.")
 
-    def read_rows():
-        return (value for key, value in json_fields(path) if key is None)
+    def read_messages():
+        with closing(json_fields(path)) as fields:
+            rows = (value for key, value in fields if key is None)
+            try:
+                yield from json_messages(rows, name, zone, chat, labels, count, progress)
+            except STRUCTURE_ERRORS:
+                raise RecoveryError(EXPORT_STRUCTURE_ERROR) from None
 
     chat = json_chat(header, name, 0)
-    chat.messages = MessageRows(lambda: json_messages(read_rows(), name, zone, chat, labels, count, progress), count)
+    chat.messages = MessageRows(read_messages, count)
     chat.source = name
     return [chat]
 
@@ -507,7 +540,7 @@ def discover(snap: Snapshot):
         page = PAGE.fullmatch(path.name)
         if page:
             folder = path.parent.as_posix() if path.parent.parts else ""
-            groups.setdefault(folder, []).append((int(page[1] or 1), name))
+            groups.setdefault(folder, []).append((page_number(page), name))
         elif path.name.lower() == "result.json":
             json_files.append(name)
         elif path.suffix.lower() == ".json":
@@ -553,8 +586,8 @@ def parse(
         else:
             for folder, pages in groups.items():
                 chats.append(parse_html(snap, folder, pages, zone, progress))
-    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-        raise RecoveryError("Не удалось разобрать структуру экспорта Telegram Desktop.") from None
+    except STRUCTURE_ERRORS:
+        raise RecoveryError(EXPORT_STRUCTURE_ERROR) from None
     if not chats:
         raise RecoveryError("В источнике не найден диалог Telegram Desktop.")
     if export_format == "auto" and chosen == "json" and groups:

@@ -297,7 +297,7 @@ namespace GAssets
                         UpdateError.Require(info.ReleaseId == row.Int("id", 1) && info.Tag == row.Text("tag_name") &&
                             package != null && package.Text("name") == info.Name && package.Int("size") == info.Size &&
                             (!package.TryGetValue("digest", out var digest) || digest == null ||
-                             (string)digest == "sha256:" + info.Sha256), "RELEASE_MISMATCH");
+                             digest is string assetDigest && assetDigest == "sha256:" + info.Sha256), "RELEASE_MISMATCH");
                         if (info.Version.Channel == "stable" && row.TryGetValue("prerelease", out var pre) && pre is bool flag && flag)
                             throw new UpdateError("RELEASE_MISMATCH");
                         if (info.Version.Channel == channel)

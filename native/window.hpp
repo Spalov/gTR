@@ -4,7 +4,6 @@
 
 #include <QJsonArray>
 #include <QMainWindow>
-#include <QModelIndex>
 
 class QAudioOutput;
 class QCheckBox;
@@ -47,7 +46,7 @@ private:
     void adoptProject(const QJsonObject &value);
     void selectChat();
     void messages(bool next = false);
-    void showMessage(const QModelIndex &index);
+    void showMessage(const QJsonObject &record);
     QJsonObject selectionScope() const;
     QJsonObject selectionFilters() const;
     void editSelection(const QString &action, QJsonObject params = {});
@@ -118,6 +117,7 @@ private:
     QPushButton *redoSelection_;
     QStandardItemModel *records_;
     QPushButton *older_;
+    QPushButton *openReply_;
     QLabel *message_;
     QLabel *picture_;
     QPushButton *preview_;

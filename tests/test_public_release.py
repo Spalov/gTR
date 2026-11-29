@@ -10,7 +10,7 @@ from zipfile import ZipFile
 import pytest
 from telethon import functions, types
 
-from gtr import BETA_NUMBER, updates
+from gtr import BETA_NUMBER, BETA_VERSION, updates
 from gtr.account import Account, AccountManager, create_client, registration_age
 from gtr.mock_api import offline_result
 from gtr.model import RecoveryError
@@ -152,7 +152,7 @@ def update_file(folder, beta, *, fix=False, extra=None):
 def asset_data(update, *, digest=None):
     raw = update.path.read_bytes()
     return {
-        "tag_name": f"beta-{update.number}" + ("-fix" if update.fix else ""),
+        "tag_name": update.tag,
         "draft": False,
         "assets": [
             {
@@ -191,14 +191,14 @@ def test_official_update_installs_separately_and_uses_existing_data(tmp_path, mo
     config = project / "settings.txt"
     config.write_text("existing data")
 
-    found = updates.find_download(tmp_path)
+    found = updates.find_download(tmp_path, current=BETA_VERSION)
     assert found == updates.Update(archive, NEXT)
     mock_release(monkeypatch, asset_data(found))
     stages = set()
-    installed = updates.install(found, lambda stage, *_: stages.add(stage))
+    installed = updates.install(found, lambda stage, *_: stages.add(stage), current=BETA_VERSION)
     assert installed.parent == previous.parent
     assert installed.name == f"gTR-Beta-{NEXT}"
-    assert updates.installed_update() == installed
+    assert updates.installed_update(current=BETA_VERSION) == installed
     assert updates.installed_update(current=NEXT) is None
     assert (installed / "gTR.cmd").read_bytes() == b"sample content"
     assert original.read_text() == "previous build"
@@ -219,6 +219,30 @@ def test_fix_is_ordered_after_its_original_beta_and_before_the_next(tmp_path):
     later = update_file(tmp_path, 6)
     assert updates.find_download(tmp_path, current=5) == updates.Update(later, 6)
     assert updates.find_download(tmp_path, current=(5, True)) == updates.Update(later, 6)
+
+
+def test_stable_updates_follow_the_beta_series_and_keep_receipts(tmp_path, monkeypatch):
+    beta = update_file(tmp_path, NEXT)
+    archive = tmp_path / "gTR-1.0.1-Windows-x64.zip"
+    with ZipFile(archive, "w") as package:
+        for name in updates.REQUIRED:
+            package.writestr(f"gTR-1.0.1/{name}", b"sample content")
+    with pytest.raises(RecoveryError):
+        updates.candidate(beta, current=(1, 0, 0))
+    for current in (BETA_VERSION, (1, 0, 0)):
+        found = updates.find_download(tmp_path, current=current)
+        assert found.path == archive and found.tag == "v1.0.1" and found.version == (1, 0, 1)
+    mock_release(monkeypatch, asset_data(found) | {"prerelease": True})
+    with pytest.raises(RecoveryError, match="GitHub"):
+        updates.install(found, current=(1, 0, 0))
+    mock_release(monkeypatch, asset_data(found) | {"prerelease": False})
+    installed = updates.install(found, current=(1, 0, 0))
+    receipt = json.loads((installed / updates.RECEIPT).read_text())
+    assert receipt["stable"] == "1.0.1" and installed.name == "gTR-1.0.1"
+    assert updates.installed_update(current=(1, 0, 0)) == installed
+    assert updates.installed_update(current=(1, 0, 1)) is None
+    (installed / updates.RECEIPT).write_text("[]", encoding="ascii")
+    assert updates.installed_update(current=(1, 0, 0)) is None
 
 
 def test_install_beta_5_fix_uses_its_own_tag_and_preserves_previous_installation(tmp_path, monkeypatch):
@@ -255,26 +279,26 @@ def test_install_beta_5_fix_uses_its_own_tag_and_preserves_previous_installation
 
 
 def test_update_leaves_no_installation_when_digest_differs(tmp_path, monkeypatch):
-    found = updates.candidate(update_file(tmp_path, NEXT))
+    found = updates.candidate(update_file(tmp_path, NEXT), current=BETA_VERSION)
     mock_release(monkeypatch, asset_data(found, digest="0" * 64))
     with pytest.raises(RecoveryError, match="Контрольная сумма"):
-        updates.install(found)
+        updates.install(found, current=BETA_VERSION)
     assert not list((app_home() / "versions").iterdir())
 
 
 def test_update_rejects_duplicate_windows_paths(tmp_path, monkeypatch):
-    found = updates.candidate(update_file(tmp_path, NEXT, extra="GTR.CMD"))
+    found = updates.candidate(update_file(tmp_path, NEXT, extra="GTR.CMD"), current=BETA_VERSION)
     mock_release(monkeypatch, asset_data(found))
     with pytest.raises(RecoveryError, match="недопустимый путь"):
-        updates.install(found)
-    assert updates.installed_update() is None
+        updates.install(found, current=BETA_VERSION)
+    assert updates.installed_update(current=BETA_VERSION) is None
 
 
 @pytest.mark.parametrize("works", [True, False])
 def test_portable_launch_rolls_back_when_new_window_does_not_open(tmp_path, monkeypatch, works):
-    found = updates.candidate(update_file(tmp_path, NEXT))
+    found = updates.candidate(update_file(tmp_path, NEXT), current=BETA_VERSION)
     mock_release(monkeypatch, asset_data(found))
-    installed = updates.install(found)
+    installed = updates.install(found, current=BETA_VERSION)
     previous = app_home() / "projects" / "synthetic.txt"
     previous.parent.mkdir()
     previous.write_bytes(b"synthetic data")
@@ -289,9 +313,9 @@ def test_portable_launch_rolls_back_when_new_window_does_not_open(tmp_path, monk
     monkeypatch.setattr(updates.subprocess, "Popen", launch)
     if works:
         updates.launch(installed)
-        assert updates.installed_update() == installed
+        assert updates.installed_update(current=BETA_VERSION) == installed
     else:
         with pytest.raises(RecoveryError, match="Новая версия не запустилась"):
             updates.launch(installed)
-        assert updates.installed_update() is None
+        assert updates.installed_update(current=BETA_VERSION) is None
     assert previous.read_bytes() == b"synthetic data"

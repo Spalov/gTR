@@ -48,6 +48,7 @@ namespace GAssets
     internal sealed class Gau
     {
         public const int AppControlExit = 43;
+        private static readonly string[] ManifestNames = { ".gassets-manifest.json", ".gassets-manifest.sig" };
         private readonly Publisher publisher;
         private readonly string programs;
         public readonly string StateRoot, DataRoot;
@@ -170,15 +171,12 @@ namespace GAssets
             Directory.Delete(root);
         }
 
-        private void CheckOnlyProgramFiles(string root, Product product)
+        private string[] CheckOnlyProgramFiles(string root, Product product)
         {
-            if (!Directory.Exists(root)) return;
+            if (!Directory.Exists(root)) return Array.Empty<string>();
             var manifest = InstallRecord.ReadManifest(root, product, publisher);
-            var names = new HashSet<string>(manifest.Array("files")
-                .Select(item => new FileSpec((Dictionary<string, object>)item).Path), StringComparer.OrdinalIgnoreCase)
-            {
-                ".gassets-manifest.json", ".gassets-manifest.sig"
-            };
+            var files = manifest.Array("files").Select(item => new FileSpec((Dictionary<string, object>)item).Path).ToArray();
+            var names = new HashSet<string>(files.Concat(ManifestNames), StringComparer.OrdinalIgnoreCase);
             var folders = new Stack<string>();
             folders.Push(root);
             while (folders.Count > 0)
@@ -190,6 +188,18 @@ namespace GAssets
                     else UpdateError.Require(names.Contains(path.Substring(root.Length + 1).Replace('\\', '/')), "UNMANAGED_FILES");
                 }
             }
+            return files;
+        }
+
+        private static void RemoveEmptyBackupDirectories(string root)
+        {
+            foreach (var path in Directory.EnumerateFileSystemEntries(root))
+            {
+                Locations.Local(path);
+                UpdateError.Require(Directory.Exists(path), "UNMANAGED_FILES");
+                RemoveEmptyBackupDirectories(path);
+            }
+            Directory.Delete(root);
         }
 
         private static void WithProduct(Product product, Action work)
@@ -225,10 +235,10 @@ namespace GAssets
             var current = At(root, "current");
             var old = At(root, ".old");
             var stage = At(root, ".stage");
-            if (phase == "COMMITTING")
+            if (phase == "COMMITTING" || phase == "RETIRING_PREVIOUS")
             {
                 // A health check was durably acknowledged. Complete the commit.
-                Commit(product, root, operation);
+                Commit(product, root, operation, phase == "RETIRING_PREVIOUS");
                 return;
             }
             UpdateError.Require(new[] { "VERIFIED", "STAGED", "INSTALLING", "SWITCHED", "HEALTH_CHECK" }.Contains(phase),
@@ -247,17 +257,31 @@ namespace GAssets
             Record(product, "ROLLBACK_REQUIRED", Installed(product)?.Version.ToString() ?? "", "RESTORED");
         }
 
-        private void Commit(Product product, string root, string operation)
+        private void Commit(Product product, string root, string operation, bool retiring = false)
         {
+            var verified = Installed(product);
+            UpdateError.Require(verified != null, "INSTALL_DAMAGED");
             var old = At(root, ".old");
             var previous = At(root, "previous");
             if (Directory.Exists(old))
             {
-                RemoveTree(previous);
+                if (Directory.Exists(previous))
+                {
+                    if (!retiring)
+                    {
+                        // Keep the signed list until all listed files have been removed.
+                        foreach (var name in CheckOnlyProgramFiles(previous, product))
+                        {
+                            var file = At(previous, name);
+                            if (File.Exists(file)) File.Delete(file);
+                        }
+                        Phase(product, "RETIRING_PREVIOUS", true, operation);
+                    }
+                    foreach (var name in ManifestNames) File.Delete(At(previous, name));
+                    RemoveEmptyBackupDirectories(previous);
+                }
                 Directory.Move(old, previous);
             }
-            var verified = Installed(product);
-            UpdateError.Require(verified != null, "INSTALL_DAMAGED");
             Register(product, verified.Version, true, Directory.Exists(previous));
             Record(product, operation, verified.Version.ToString(), "COMMITTED");
             File.Delete(Transaction(product));
@@ -353,7 +377,7 @@ namespace GAssets
                 {
                     Directory.CreateDirectory(stage);
                     foreach (var file in backup.Manifest.Array("files").Select(raw => new FileSpec((Dictionary<string, object>)raw))
-                                 .Select(file => file.Path).Concat(new[] { ".gassets-manifest.json", ".gassets-manifest.sig" }))
+                                 .Select(file => file.Path).Concat(ManifestNames))
                     {
                         var target = At(stage, file);
                         Directory.CreateDirectory(Path.GetDirectoryName(target));

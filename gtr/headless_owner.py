@@ -101,13 +101,13 @@ class OwnerFlow:
             manager = self.owner.manager
             return await self.login(await (manager.submit_password(value) if password else manager.submit_code(value)))
         if method in ("account.disconnect", "account.forget"):
+            if method == "account.forget" and p.get("confirmed") is not True:
+                raise ProtocolError
             self.targets.clear()
             self.test = None
             self.lease = ""
             await self.owner.disconnect()
             if method == "account.forget":
-                if p.get("confirmed") is not True:
-                    raise ProtocolError
                 local(vault_path()).unlink(missing_ok=True)
                 if p.get("api") is True:
                     local(api_vault_path()).unlink(missing_ok=True)
@@ -149,6 +149,8 @@ class OwnerFlow:
             self.lease = ""
             return await self.owner.execute(self.owner.review, progress)
 
+        if method == "import.validate" and p.get("consented") is not True:
+            raise ProtocolError
         target = self.target(p["target"])
         account = self.owner.manager.account
         if account is None:
@@ -163,8 +165,6 @@ class OwnerFlow:
             target = await self.owner.manager.test_target(target.id, target.title)
             self.targets[str(target.id)] = target
         if method == "import.validate":
-            if p.get("consented") is not True:
-                raise ProtocolError
             self.invalidate()
             expected = p.get("manifest")
             if expected is not None and (not isinstance(expected, str) or not re.fullmatch(r"[a-f0-9]{64}", expected)):

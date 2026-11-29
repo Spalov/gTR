@@ -1,6 +1,7 @@
 """Exercise both launchers and the exact runtime contained in the Windows ZIP."""
 
 import argparse
+import json
 import os
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -13,7 +14,15 @@ import win32api
 import win32con
 import win32gui
 import win32process
-from build_release import EMBED, FILE_VERSION, NAME, RELEASE, ROOT, VERSION
+from build_release import (
+    EMBED,
+    FILE_VERSION,
+    NAME,
+    RELEASE,
+    REQUIREMENTS,
+    ROOT,
+    VERSION,
+)
 
 
 def members(archive):
@@ -87,6 +96,22 @@ def check(folder, work, suite):
     shell = [os.environ["ComSpec"], "/d", "/c", str(cmd)]
     expected = f"gTR {VERSION}"
     assert subprocess.check_output([*shell, "--version"], cwd=folder, env=env).decode().strip() == expected
+    user_base = work / "synthetic-user-base"
+    (user_base / "Python314" / "site-packages").mkdir(parents=True)
+    runtime_env = {**env, "PYTHONUSERBASE": str(user_base)}
+    runtime_env.pop("PYTHONNOUSERSITE", None)
+    runtime_probe = (
+        "import gtr, json, site, sys, win32crypt; "
+        "from importlib.metadata import version; "
+        "print(json.dumps({'user_site': site.getusersitepackages() in sys.path, "
+        "'site_disabled': bool(sys.flags.no_site), 'tzdata': version('tzdata')}))"
+    )
+    runtime = json.loads(subprocess.check_output([str(python), "-X", "utf8", "-c", runtime_probe],
+                                                cwd=folder, env=runtime_env, timeout=20))
+    assert not runtime["user_site"] and runtime["site_disabled"], "Portable runtime loaded the user Python site"
+    expected_tzdata = next(line.split("==", 1)[1] for line in REQUIREMENTS.read_text().splitlines()
+                           if line.startswith("tzdata=="))
+    assert runtime["tzdata"] == expected_tzdata, "Portable runtime loaded a different tzdata version"
     try:
         assert open_gui([str(exe)], folder, env) == 0
         print("gTR.exe opened and closed its Qt window", flush=True)
@@ -107,7 +132,7 @@ def check(folder, work, suite):
         script = f"""
 from pathlib import Path
 import sys
-import PySide6, telethon, win32crypt, gtr
+import gtr, PySide6, telethon, win32crypt
 assert all(Path(m.__file__).is_relative_to(Path.cwd()) for m in (PySide6, telethon, win32crypt, gtr))
 assert gtr.__version__ == {expected.removeprefix("gTR ")!r} and sys.version_info[:3] == {runtime_version!r}
 sys.path.append({str(testing)!r})
@@ -154,6 +179,8 @@ assert version.decode().strip() == "gTR " + __version__
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Run the release smoke test with Python assertions enabled.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--pytest", action="store_true")

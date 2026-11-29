@@ -111,6 +111,8 @@ def oriented_image(frame, details, max_side=480):
 def inspect(path, *, member=None, poster=False):
     with media_source(path, member=member) as stream, open_media(stream, name=member or Path(path).name) as opened:
         container, mime = opened
+        if poster and not container.streams.video:
+            raise ValueError("poster_requires_video")
         details = metadata(container, mime)
         if container.streams.video:
             frame = next(container.decode(video=0), None)

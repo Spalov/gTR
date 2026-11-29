@@ -15,7 +15,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile
 
-from . import BETA_VERSION, beta_folder, beta_label
+from . import BETA_VERSION, STABLE_VERSION, beta_folder, beta_label
 from .files import (
     BLOCK,
     local,
@@ -30,9 +30,15 @@ from .model import RecoveryError, quiet
 from .owner import app_home
 
 OFFICIAL_REPOSITORY = "Spalov/gTR"
-RELEASE_PATTERN = r"gTR-Beta-([1-9][0-9]{0,4})(-Fix(?:-([2-9]|[1-9][0-9]{1,3}))?)?"
+RELEASE_COMPONENT = r"(?:0|[1-9][0-9]{0,4})"
+STABLE_PATTERN = rf"{RELEASE_COMPONENT}[.]{RELEASE_COMPONENT}[.]{RELEASE_COMPONENT}"
+RELEASE_PATTERN = (
+    r"gTR-(?:Beta-(?P<beta>[1-9][0-9]{0,4})(?P<fixed>-Fix(?:-(?P<fix>[2-9]|[1-9][0-9]{1,3}))?)?"
+    rf"|(?P<stable>{STABLE_PATTERN}))"
+)
 ARCHIVE = re.compile(RELEASE_PATTERN + r"-Windows-x64\.zip")
 FOLDER = re.compile(RELEASE_PATTERN)
+CURRENT_VERSION = tuple(map(int, STABLE_VERSION.split("."))) if STABLE_VERSION else BETA_VERSION
 SHA256 = re.compile(r"[a-f0-9]{64}")
 RECEIPT = ".gtr-installed.json"
 FAILED_LAUNCH = ".gtr-launch-failed"
@@ -47,22 +53,23 @@ class Update:
     path: Path
     number: int
     fix: int = 0
+    stable: tuple[int, int, int] | None = None
 
     @property
     def version(self):
-        return self.number, self.fix
+        return self.stable or (self.number, self.fix)
 
     @property
     def label(self):
-        return beta_label(*self.version)
+        return ".".join(map(str, self.stable)) if self.stable else beta_label(self.number, self.fix)
 
     @property
     def folder_name(self):
-        return beta_folder(*self.version)
+        return f"gTR-{self.label}" if self.stable else beta_folder(self.number, self.fix)
 
     @property
     def tag(self):
-        return self.folder_name.removeprefix("gTR-").lower()
+        return f"v{self.label}" if self.stable else self.folder_name.removeprefix("gTR-").lower()
 
 
 def portable() -> bool:
@@ -90,35 +97,40 @@ def downloads():
     return Path.home() / "Downloads"
 
 
-def _current_version(current):
+def _version_order(version):
     # An integer refers to the original, unfixed Beta of that number.
-    return (current, False) if isinstance(current, int) else current
+    version = (version, 0) if isinstance(version, int) else version
+    # Stable versions have a three-part version and follow the Beta series.
+    return (len(version), *version)
 
 
-def _release_version(match):
-    return int(match[1]), int(match[3]) if match[3] else int(bool(match[2]))
+def _matched_update(path, match):
+    if stable := match["stable"]:
+        major, minor, patch = map(int, stable.split("."))
+        return Update(path, major, stable=(major, minor, patch))
+    return Update(path, int(match["beta"]), int(match["fix"] or bool(match["fixed"])))
 
 
-def candidate(path, current=BETA_VERSION):
+def candidate(path, current=CURRENT_VERSION):
     path = local(Path(path))
     match = ARCHIVE.fullmatch(path.name)
     if match and path.is_file() and 0 < path.stat().st_size <= MAX_ARCHIVE:
-        update = Update(path, *_release_version(match))
-        if update.version > _current_version(current):
+        update = _matched_update(path, match)
+        if _version_order(update.version) > _version_order(current):
             return update
-    raise RecoveryError("Выберите скачанный ZIP более нового выпуска gTR Beta.")
+    raise RecoveryError("Выберите скачанный ZIP более нового выпуска gTR.")
 
 
-def find_download(folder=None, current=BETA_VERSION):
+def find_download(folder=None, current=CURRENT_VERSION):
     try:
         root = local(Path(folder or downloads()))
         latest = None
-        for path in root.glob("gTR-Beta-*-Windows-x64.zip"):
+        for path in root.glob("gTR-*-Windows-x64.zip"):
             try:
                 found = candidate(path, current)
             except (OSError, RecoveryError):
                 continue
-            if latest is None or found.version > latest.version:
+            if latest is None or _version_order(found.version) > _version_order(latest.version):
                 latest = found
         return latest
     except (OSError, RecoveryError):
@@ -143,7 +155,7 @@ def official_asset(update):
             if len(body) > 1024**2:
                 raise ValueError
         release = json.loads(body)
-        if release["tag_name"] != update.tag or release["draft"]:
+        if release["tag_name"] != update.tag or release["draft"] or (update.stable and release.get("prerelease")):
             raise ValueError
         asset = next(
             x for x in release["assets"] if x["name"] == update.path.name and x["state"] == "uploaded"
@@ -221,7 +233,7 @@ def _versions():
     return local(app_home() / "versions")
 
 
-def install(update, progress=quiet, *, current=BETA_VERSION):
+def install(update, progress=quiet, *, current=CURRENT_VERSION):
     update = candidate(update.path, current)
     progress("verify_update", 0, 0)
     size, digest = official_asset(update)
@@ -242,8 +254,12 @@ def install(update, progress=quiet, *, current=BETA_VERSION):
             with new_directory(dest) as work:
                 _extract(copy, work, dest.name, progress)
                 with (work / RECEIPT).open("x", encoding="ascii") as output:
-                    fix = bool(update.fix) if update.fix < 2 else update.fix
-                    json.dump({"beta": update.number, "fix": fix, "sha256": digest}, output)
+                    if update.stable:
+                        version = {"stable": update.label}
+                    else:
+                        fix = bool(update.fix) if update.fix < 2 else update.fix
+                        version = {"beta": update.number, "fix": fix}
+                    json.dump({**version, "sha256": digest}, output)
     except (OSError, BadZipFile, RuntimeError, ValueError):
         raise RecoveryError(
             "Не удалось установить обновление. Проверьте свободное место и целостность архива."
@@ -251,16 +267,17 @@ def install(update, progress=quiet, *, current=BETA_VERSION):
     return dest
 
 
-def installed_update(current=BETA_VERSION):
+def installed_update(current=CURRENT_VERSION):
     latest = None
-    current = _current_version(current)
+    highest = _version_order(current)
     try:
-        for folder in _versions().glob("gTR-Beta-*"):
+        for folder in _versions().glob("gTR-*"):
             match = FOLDER.fullmatch(folder.name)
             if not match:
                 continue
-            version = _release_version(match)
-            if version <= current:
+            update = _matched_update(folder, match)
+            order = _version_order(update.version)
+            if order <= highest:
                 continue
             try:
                 folder = local(folder)
@@ -268,18 +285,24 @@ def installed_update(current=BETA_VERSION):
                     continue
                 with local(folder / RECEIPT).open("rb") as marker:
                     data = json.loads(marker.read(256))
-                if type(data["beta"]) is not int or data["beta"] != version[0]:
+                if not isinstance(data, dict):
                     continue
-                fix = data.get("fix", False)
-                if type(fix) not in (bool, int) or int(fix) != version[1]:
-                    continue
+                if update.stable:
+                    if data.get("stable") != update.label:
+                        continue
+                else:
+                    if type(data["beta"]) is not int or data["beta"] != update.number:
+                        continue
+                    fix = data.get("fix", False)
+                    if type(fix) not in (bool, int) or int(fix) != update.fix:
+                        continue
                 if not SHA256.fullmatch(data["sha256"]):
                     continue
                 if any(not local(folder / name).is_file() for name in REQUIRED):
                     continue
             except (OSError, RecoveryError, ValueError, TypeError, KeyError):
                 continue
-            current, latest = version, folder
+            highest, latest = order, folder
     except (OSError, RecoveryError):
         return None
     return latest

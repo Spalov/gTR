@@ -14,6 +14,7 @@
 #include <QLocalSocket>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -113,6 +114,7 @@ int main(int argc, char **argv) {
     const HANDLE instance = CreateMutexW(nullptr, FALSE, mutexName.c_str());
     if (instance == nullptr)
         return 3;
+    const auto instanceHandle = qScopeGuard([instance] { CloseHandle(instance); });
     const DWORD wait = WaitForSingleObject(instance, 0);
     if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
         QLocalSocket client;
@@ -124,19 +126,14 @@ int main(int argc, char **argv) {
             QMessageBox::information(nullptr, "gTR",
                 B("Программа запускается или обновляется. Повторите позже.", "Програма запускається або оновлюється. Спробуйте пізніше."));
         }
-        CloseHandle(instance);
         return 0;
     }
+    const auto instanceLock = qScopeGuard([instance] { ReleaseMutex(instance); });
 #endif
     QLocalServer server;
     server.setSocketOptions(QLocalServer::UserAccessOption);
-    if (!server.listen(QString::fromUtf8(identity))) {
-#ifdef Q_OS_WIN
-        ReleaseMutex(instance);
-        CloseHandle(instance);
-#endif
+    if (!server.listen(QString::fromUtf8(identity)))
         return 3;
-    }
     app.setWindowIcon(QIcon(dir.filePath("gtr/assets/gtr.ico")));
     Window window(dir.absolutePath(), python, args.value("project"));
     QObject::connect(&server, &QLocalServer::newConnection, &window, [&] {
@@ -153,9 +150,5 @@ int main(int argc, char **argv) {
     window.show();
     const int result = app.exec();
     server.close();
-#ifdef Q_OS_WIN
-    ReleaseMutex(instance);
-    CloseHandle(instance);
-#endif
     return result;
 }

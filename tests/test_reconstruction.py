@@ -2,10 +2,12 @@ import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
 from conftest import message, write_json
 
 from gtr.conversion import prepare
 from gtr.core import analyze, catalogue, summary
+from gtr.model import RecoveryError
 from gtr.parser import timestamp
 
 
@@ -51,6 +53,33 @@ def test_missing_page_breaks_group_and_finds_gap(tmp_path):
     (src / "messages10.html").write_text(html_msg(3, joined=True), encoding="utf-8")
     result = summary(analyze(src, tmp_path / "p"))
     assert result["issues"] == {"page_gap": 1, "unknown_sender": 1}
+
+
+@pytest.mark.parametrize("continuation", ["messages2.html", "messages.html.2"])
+@pytest.mark.parametrize("select_file", [False, True], ids=["folder", "selected-file"])
+def test_numbered_html_continuations_preserve_all_pages(tmp_path, continuation, select_file):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "messages.html").write_text(html_msg(1, "Synthetic", '<div class="text">Первое</div>'), encoding="utf-8")
+    second = source / continuation
+    second.write_text(html_msg(2, joined=True, body='<div class="text">Друге 🧭</div>'), encoding="utf-8")
+    project = analyze(second if select_file else source, tmp_path / "project")
+    with catalogue(project) as db:
+        assert [tuple(row) for row in db.execute("SELECT source_id,sender,text FROM messages ORDER BY id")] == [
+            ("1", "Synthetic", "Первое"), ("2", "Synthetic", "Друге 🧭"),
+        ]
+    assert summary(project)["issues"] == {}
+
+
+def test_duplicate_html_page_numbers_are_rejected_without_a_partial_project(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("messages.html", "messages2.html", "messages.html.2"):
+        (source / name).write_text(html_msg(1, "Synthetic"), encoding="utf-8")
+    target = tmp_path / "project"
+    with pytest.raises(RecoveryError, match="структуру экспорта"):
+        analyze(source, target)
+    assert not target.exists()
 
 
 def test_columns_types_and_replies(project):

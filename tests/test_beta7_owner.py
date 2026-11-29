@@ -118,3 +118,40 @@ def test_native_owner_recovers_staged_attempt_from_a_new_service(project, tmp_pa
     assert "recoverable_preparation" not in offline_result(restarted.run("profile.use", target, quiet))
     assert offline_result(restarted.run("import.validate", params, quiet))["lease"]
     assert not transport.started
+
+
+def test_declined_forget_keeps_the_connected_account_and_preflight():
+    manager = SyntheticAccount()
+    account = manager.account = Account(671, "Synthetic")
+    manager.client = object()
+    flow = OwnerFlow(OwnerSession(manager))
+    target = Target(674, "Synthetic dialog", "pm", "synthetic")
+    flow.targets[str(target.id)] = target
+    flow.lease = "test-only-confirmation"
+
+    with pytest.raises(ProtocolError):
+        offline_result(flow.run("account.forget", {"confirmed": False}, quiet))
+
+    assert manager.account == account
+    assert flow.target(str(target.id)) == target
+    assert flow.lease == "test-only-confirmation"
+
+
+def test_declined_import_does_not_resolve_a_saved_target_or_open_the_journal(tmp_path):
+    calls = []
+
+    class SavedTargetAccount(SyntheticAccount):
+        async def test_target(self, identifier, title):
+            calls.append("resolve target")
+            return Target(identifier, title, "pm", "synthetic")
+
+    manager = SavedTargetAccount()
+    manager.account = Account(671, "Synthetic")
+    flow = OwnerFlow(OwnerSession(manager, journal_factory=lambda *_: calls.append("open journal")))
+    flow.targets["674"] = Target(674, "Synthetic dialog", "pm", None)
+    params = {"target": "674", "bundle": str(tmp_path / "bundle"), "consented": False}
+
+    with pytest.raises(ProtocolError):
+        offline_result(flow.run("import.validate", params, quiet))
+
+    assert calls == []

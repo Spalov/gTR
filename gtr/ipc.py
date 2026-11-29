@@ -127,11 +127,20 @@ def recent_projects(params, progress):
 
 def chat_page(params, progress):
     project = request_path(params["project"])
-    chat, before, limit = params["chat"], params.get("before", MAX_ID), params.get("limit", 80)
+    chat = params["chat"]
     query = params.get("query", "")
-    if (not number(chat) or not number(before, maximum=MAX_ID) or not number(limit, maximum=80)
-            or (query != "" and not string(query, 160))):
+    if not number(chat) or (query != "" and not string(query, 160)):
         raise ProtocolError
+    if "message_id" in params:
+        bound = params["message_id"]
+        if not number(bound, maximum=MAX_ID) or params.keys() & {"before", "limit", "query"}:
+            raise ProtocolError
+        comparison, limit = "=", 1
+    else:
+        bound, limit = params.get("before", MAX_ID + 1), params.get("limit", 80)
+        if ("before" in params and not number(bound, maximum=MAX_ID)) or not number(limit, maximum=80):
+            raise ProtocolError
+        comparison = "<"
     with catalogue(project) as db:
         # VM checkpoints also make an unsuccessful search through a large archive cancellable.
         cancelled = False
@@ -148,17 +157,17 @@ def chat_page(params, progress):
         db.create_function("fold", 1, str.casefold, deterministic=True)
         try:
             rows = db.execute(
-                """SELECT m.id,substr(m.sender,1,240) AS sender,m.date_iso AS date,substr(m.text,1,1000) AS text,
+                f"""SELECT m.id,substr(m.sender,1,240) AS sender,m.date_iso AS date,substr(m.text,1,1000) AS text,
                     m.service,m.target AS reply,
                     json_extract(m.meta,'$.forward.is_forwarded') AS is_forward,
                     substr(json_extract(m.meta,'$.forward.historical_sender_name'),1,240) AS forwarded,
                     json_extract(m.meta,'$.forward.privacy_state') AS forward_privacy,
                     (SELECT min(a.id) FROM assets a WHERE a.msg=m.id AND a.status='ok') AS attachment,
                     (SELECT count(*) FROM assets a WHERE a.msg=m.id) AS attachments
-                    FROM messages m WHERE m.chat=? AND m.id<?
+                    FROM messages m WHERE m.chat=? AND m.id {comparison} ?
                       AND (?='' OR instr(fold(m.text),?)>0 OR instr(fold(m.sender),?)>0)
                     ORDER BY m.id DESC LIMIT ?""",
-                (chat, before, query, query.casefold(), query.casefold(), limit + 1),
+                (chat, bound, query, query.casefold(), query.casefold(), limit + 1),
             ).fetchall()
         finally:
             db.set_progress_handler(None, 0)
@@ -427,7 +436,7 @@ METHODS = {
     "project.list": (recent_projects, set(), set()),
     "project.open": (open_project, {"project"}, set()),
     "archive.analyze": (archive_analyze, {"source"}, {"timezone", "format"}),
-    "chat.page": (chat_page, {"project", "chat"}, {"query", "before", "limit"}),
+    "chat.page": (chat_page, {"project", "chat"}, {"query", "before", "limit", "message_id"}),
     "selection.page": (selection_page, {"project", "chat"}, {"preset", "filters", "before", "limit"}),
     "selection.edit": (selection_edit, {"project", "chat", "revision", "action"}, {"preset", "ranges", "filters", "name", "note"}),
     "selection.preview": (selection_preview, {"project", "chat"}, {"preset"}),

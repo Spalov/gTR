@@ -58,8 +58,9 @@ def test_literal_photo_voice_and_webp_markers_are_not_success(bundle, project):
     source, target, mapping = mock.observations(bundle)
     attachments = {item["name"]: item for item in bundle.data["media"]}
     selected = {"photo", "voice", "sticker"}
+    included = [record for record in bundle.data["records"] if record["included"]]
     for snapshot in (source, target):
-        for record, got, (_, _, caption, _) in zip(bundle.data["records"], snapshot["messages"], mock.content):
+        for record, got, (_, _, caption, _) in zip(included, snapshot["messages"], mock.content, strict=True):
             item = attachments.get(record.get("media"))
             if not item or item["kind"] not in selected:
                 continue

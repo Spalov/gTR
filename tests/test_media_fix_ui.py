@@ -1,8 +1,10 @@
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QEventLoop, QSettings, QTimer
 from PySide6.QtWidgets import QDialog
+from shiboken6 import isValid
 
 from gtr import gui
 from gtr.i18n import set_language
@@ -46,6 +48,47 @@ def wait_for(window, condition):
     QTimer.singleShot(4000, loop.quit)
     loop.exec()
     assert condition(), window.outcome.text()
+
+
+def test_closing_window_waits_for_detached_media_preview(tmp_path, monkeypatch):
+    from gtr import media_queue_ui
+
+    app = gui.application()
+    window = gui.Window()
+    busy, release = Event(), Event()
+
+    def preview(*_args, **kwargs):
+        busy.set()
+        assert release.wait(5)
+        if progress := kwargs.get("progress"):
+            progress("inspect_media", 0, 1)
+        return None, None
+
+    monkeypatch.setattr(media_queue_ui, "preview", preview)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "local.mkv").write_bytes(b"synthetic")
+    entry = {**entries(1)[0], "source": "local.mkv"}
+    tools = SimpleNamespace(ffmpeg=None, ffprobe=None)
+    dialog = CompatibilityDialog(window, [entry], tmp_path, tools)
+    window.show()
+    dialog.show()
+    dialog.request_preview()
+    worker = dialog.preview_job
+    try:
+        assert busy.wait(2) and worker.isRunning()
+        dialog.reject()
+        assert window.isVisible() and worker.parent() is window
+        assert not window.close()
+        assert window.isVisible() and worker.isInterruptionRequested()
+        release.set()
+        wait_for(window, lambda: not window.isVisible())
+    finally:
+        release.set()
+        if isValid(worker):
+            worker.wait(5000)
+        app.processEvents()
+        window.close()
 
 
 def test_waiting_resumes_in_place_and_choices_survive_restart(tmp_path, monkeypatch):

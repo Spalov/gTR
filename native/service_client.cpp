@@ -30,19 +30,24 @@ QJsonObject responseFrame(const QByteArray &line) {
     if (error.error != QJsonParseError::NoError || !parsed.isObject())
         return {};
     const auto value = parsed.object();
-    if (!value["v"].isDouble() || value["v"].toInteger() != protocolVersion
-        || !value["id"].isDouble() || value["id"].toInteger() <= 0)
+    const auto id = value["id"].toInteger();
+    if (value["v"].toInteger() != protocolVersion || id <= 0 || id > requestIdLimit)
         return {};
-    const bool result = value["result"].isObject();
-    const bool failure = value["error"].isObject() && value["error"].toObject()["code"].isString();
-    const bool progress = value["event"].toString() == "progress" && value["stage"].isString()
-        && value["done"].isDouble() && value["total"].isDouble();
+    const bool result = value.contains("result");
+    const bool failure = value.contains("error");
+    const bool progress = value.contains("event");
+    if (static_cast<int>(result) + static_cast<int>(failure) + static_cast<int>(progress) != 1
+        || (result && !value["result"].isObject())
+        || (failure && value["error"].toObject()["code"].toString().isEmpty())
+        || (progress && (value["event"].toString() != "progress" || !value["stage"].isString()
+                         || value["done"].toInteger(-1) < 0 || value["total"].toInteger(-1) < 0)))
+        return {};
     if (value.contains("wait_seconds")) {
         const int wait = value["wait_seconds"].toInt();
         if (!progress || value["stage"].toString() != "upload_file_parts" || wait < 1 || wait > 3600)
             return {};
     }
-    return static_cast<int>(result) + static_cast<int>(failure) + static_cast<int>(progress) == 1 ? value : QJsonObject{};
+    return value;
 }
 
 ServiceClient::ServiceClient(QString root, QString python, QObject *parent)
@@ -121,6 +126,8 @@ bool ServiceClient::available() const {
 }
 
 qint64 ServiceClient::write(const QString &method, const QJsonObject &params) {
+    if (sequence_ >= requestIdLimit)
+        return 0;
     const auto packet = requestFrame(++sequence_, method, params);
     return packet.size() <= frameLimit && process_.write(packet) == packet.size() ? sequence_ : 0;
 }

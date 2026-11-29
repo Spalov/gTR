@@ -24,7 +24,10 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE = ROOT / "release"
 release_version = run_path(str(ROOT / "gtr/__init__.py"))
 VERSION = release_version["__version__"]
-FILE_VERSION = (release_version["BETA_NUMBER"], 0, int(release_version["BETA_FIX"]), 0)
+STABLE_VERSION = release_version["STABLE_VERSION"]
+FILE_VERSION = (*map(int, STABLE_VERSION.split(".")), 0) if STABLE_VERSION else (
+    release_version["BETA_NUMBER"], 0, int(release_version["BETA_FIX"]), 0,
+)
 BASELINE = "gTR-1.0.1"
 BASELINE_SHA = "8b478cc4fe76c92a54e900374cae00e5c646959518c90f61374cb81c426b0dfa"
 NAME = release_version["RELEASE_NAME"]
@@ -392,7 +395,8 @@ def portable_archive(path, runtime, launcher=None, shell=None, sdk=None):
         archive_entry(
             package,
             "runtime/python314._pth",
-            io.BytesIO(b"python314.zip\n.\n..\nLib/site-packages\nimport site\n"),
+            io.BytesIO(b"python314.zip\n.\n..\nLib/site-packages\n"
+                       b"Lib/site-packages/win32\nLib/site-packages/win32/lib\nLib/site-packages/Pythonwin\n"),
         )
         for installed in distributions:
             for entry in sorted(installed.files, key=lambda item: item.as_posix()):

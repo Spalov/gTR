@@ -232,7 +232,7 @@ QString mediaKind(const QString &code) {
 QString operationState(const QString &code) {
     if (code == "COMPLETED")
         return B("Подтверждено", "Підтверджено");
-    if (code == "START_ACCEPTED" || code == "AWAITING_VERIFICATION")
+    if (code == "VERIFYING" || code == "START_ACCEPTED" || code == "AWAITING_VERIFICATION")
         return B("Ожидает сверки", "Очікує звіряння");
     if (code.contains("UNKNOWN") || code.contains("UNCERTAIN"))
         return B("Требуется сверка", "Потрібне звіряння");
@@ -534,6 +534,7 @@ QWidget *Window::archivePage() {
         messages();
     });
     connect(selectionView_, &QComboBox::activated, this, [this] { messages(); });
+    query_->setObjectName("archive-query");
     connect(chat_, &QComboBox::currentIndexChanged, this, [this] { selectChat(); });
     connect(query_, &QLineEdit::returnPressed, this, [this] { messages(); });
     connect(query_, &QLineEdit::textEdited, this, [this] {
@@ -553,6 +554,7 @@ QWidget *Window::archivePage() {
 
     auto *details = card();
     message_ = label(B("Выберите сообщение", "Виберіть повідомлення"));
+    message_->setObjectName("archive-message");
     message_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
     details->addWidget(message_);
     picture_ = label();
@@ -589,8 +591,10 @@ QWidget *Window::archivePage() {
     seek_->hide();
     duration_->hide();
     details->addLayout(mediaControls);
-    auto *openReply = button(B("Показать исходный ответ", "Показати вихідну відповідь"), this, [this, list] {
+    openReply_ = button(B("Показать исходный ответ", "Показати вихідну відповідь"), this, [this, list] {
         const auto reply = selectedRecord_["reply"].toInteger();
+        if (reply <= 0)
+            return;
         for (int i = 0; i < records_->rowCount(); ++i) {
             const auto index = records_->index(i, 0);
             if (index.data(RecordData).toJsonObject()["id"].toInteger() == reply) {
@@ -599,28 +603,25 @@ QWidget *Window::archivePage() {
                 return;
             }
         }
-        if (reply > 0) {
-            task(B("Переход к записи", "Перехід до запису"), "chat.page",
-                 {{"project", project_}, {"chat", chat_->currentData().toInt()}, {"before", reply + 1}, {"limit", 1}},
-                 [this](const QJsonObject &value) {
-                     const auto matches = value["records"].toArray();
-                     if (matches.isEmpty())
-                         return;
-                     auto *item = new QStandardItem;
-                     item->setData(matches.first().toObject(), RecordData);
-                     records_->appendRow(item);
-                     showMessage(item->index());
-                     records_->removeRow(item->row());
-                 });
-        }
+        task(B("Переход к записи", "Перехід до запису"), "chat.page",
+             {{"project", project_}, {"chat", chat_->currentData().toInt()}, {"message_id", reply}},
+             [this, list, reply](const QJsonObject &value) {
+                 const auto matches = value["records"].toArray();
+                 if (matches.size() != 1 || matches.first().toObject()["id"].toInteger() != reply) {
+                     status(B("Исходная запись в этом диалоге недоступна.", "Вихідний запис у цьому діалозі недоступний."));
+                     return;
+                 }
+                 list->selectionModel()->clear();
+                 showMessage(matches.first().toObject());
+             });
     });
-    openReply->hide();
-    details->addWidget(openReply);
+    openReply_->setObjectName("archive-reply");
+    openReply_->hide();
+    details->addWidget(openReply_);
     details->addStretch();
     connect(list->selectionModel(), &QItemSelectionModel::currentChanged, this,
-            [this, openReply](const QModelIndex &index) {
-                showMessage(index);
-                openReply->setVisible(selectedRecord_["reply"].toInteger() > 0);
+            [this](const QModelIndex &index) {
+                showMessage(index.data(RecordData).toJsonObject());
             });
     connect(player_, &QMediaPlayer::durationChanged, this, [this](qint64 ms) {
         seek_->setRange(0, static_cast<int>(std::min<qint64>(ms, 604800000)));
@@ -806,6 +807,7 @@ QWidget *Window::historyPage() {
     actions->addStretch();
     layout->addLayout(actions);
     history_ = new QTableWidget;
+    history_->setObjectName("operation-history");
     history_->setColumnCount(4);
     history_->setHorizontalHeaderLabels({B("Дата", "Дата"), B("Состояние", "Стан"),
                                          B("Записи", "Записи"), B("Медиа принято", "Медіа прийнято")});
@@ -1176,11 +1178,12 @@ void Window::selectionPreview() {
     });
 }
 
-void Window::showMessage(const QModelIndex &index) {
+void Window::showMessage(const QJsonObject &record) {
     stopPlayer();
     picture_->clear();
     picture_->hide();
-    selectedRecord_ = index.data(RecordData).toJsonObject();
+    selectedRecord_ = record;
+    openReply_->setVisible(selectedRecord_["reply"].toInteger() > 0);
     if (selectedRecord_.isEmpty()) {
         message_->setText(B("Выберите сообщение", "Виберіть повідомлення"));
         preview_->hide();
@@ -1325,8 +1328,10 @@ void Window::prepare() {
     const auto totals = plan_["summary"].toObject();
     const auto question = chat_->currentText() + "\n\n" + planText(totals) + "\n\n" +
         B("Подготовить пакет на этом компьютере?", "Підготувати пакет на цьому комп’ютері?");
-    if (QMessageBox::question(this, "gTR", question, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
-        != QMessageBox::Yes)
+    QMessageBox confirmation(QMessageBox::Question, "gTR", question, QMessageBox::Yes | QMessageBox::No, this);
+    confirmation.setTextFormat(Qt::PlainText);
+    confirmation.setDefaultButton(QMessageBox::No);
+    if (confirmation.exec() != QMessageBox::Yes)
         return;
     auto params = recoveryOptions();
     params["confirmed"] = true;
@@ -1391,10 +1396,13 @@ void Window::verify(bool snapshots) {
     }
     task(B("Верификация", "Верифікація"), "verify.local", request, [this, snapshots](const QJsonObject &value) {
         if (snapshots) {
+            const auto displayCount = [](const QJsonValue &field) {
+                return field.isDouble() ? count(field.toInteger()) : QStringLiteral("—");
+            };
             diagnosis_->setText(B("На сервере найдено записей %1 · Проверено с двух сторон %2 · Вложений без привязки %3",
                                   "На сервері знайдено записів %1 · Перевірено з двох боків %2 · Вкладень без прив’язки %3")
-                .arg(count(value["server_messages_observed"].toInteger()), count(value["client_messages_verified"].toInteger()),
-                     count(value["unresolved_attachments"].toInteger())));
+                .arg(displayCount(value["server_messages_observed"]), displayCount(value["client_messages_verified"]),
+                     displayCount(value["unresolved_attachments"])));
         } else {
             status(value["status"].toString() == "verified" ? B("Пакет совпадает с локальным проектом.",
                                                                 "Пакет збігається з локальним проєктом.")
@@ -1433,8 +1441,8 @@ void Window::updates(bool prompt) {
     if (!prompt)
         return;
     if (!installed) {
-        status(B("gAssets доступен в общем установщике gTR. Для портативной копии откройте выпуски на GitHub.",
-                 "gAssets доступний у спільному інсталяторі gTR. Для портативної копії відкрийте випуски на GitHub."));
+        status(B("Для портативной копии скачайте новый ZIP из выпусков на GitHub.",
+                 "Для портативної копії завантажте новий ZIP з випусків на GitHub."));
     } else if (!QFileInfo(programRoot).isAbsolute() || !QProcess::startDetached(path, {}, QFileInfo(path).absolutePath())) {
         status(B("Не удалось открыть gAssets. Новую версию можно скачать со страницы выпусков на GitHub.",
                  "Не вдалося відкрити gAssets. Нову версію можна завантажити зі сторінки випусків на GitHub."));

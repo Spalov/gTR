@@ -14,7 +14,7 @@ from .archive import snapshot
 from .files import digest, local, new_directory, safe_parts
 from .media import check_asset
 from .model import Cancelled, RecoveryError, quiet
-from .parser import discover, parse
+from .parser import PAGE, discover, page_number, parse
 from .replies import resolve as resolve_replies
 
 SCHEMA = """
@@ -178,11 +178,9 @@ def reconstruct(db, chats, snap, progress):
         if chat.key.startswith("html:"):
             from pathlib import PurePosixPath
 
-            from .parser import PAGE
-
             root = chat.key[5:]
             numbers = [
-                int(match[1] or 1)
+                page_number(match)
                 for p in snap.files
                 if str(PurePosixPath(p).parent) == root and (match := PAGE.fullmatch(PurePosixPath(p).name))
             ]
@@ -195,7 +193,7 @@ def reconstruct(db, chats, snap, progress):
 def analyze(source: Path, dest: Path, timezone_name="UTC", progress=quiet, *, export_format="auto"):
     source = local(source)
     with new_directory(dest, (source,)) as work:
-        if source.is_file() and source.suffix.lower() in {".html", ".json"}:
+        if source.is_file() and (source.suffix.lower() in {".html", ".json"} or PAGE.fullmatch(source.name)):
             from .selected_export import selected_snapshot
 
             snap, sources = selected_snapshot(source, work / "source", timezone_name, progress)

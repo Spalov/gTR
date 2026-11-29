@@ -2,10 +2,13 @@ import gzip
 import io
 import json
 import struct
+from contextlib import contextmanager
+from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
 
+from gtr import gge_video
 from gtr.gge_io import BoundedReader, media_source, preflight_zip
 from gtr.gge_metadata import capture_date
 from gtr.media import identify
@@ -70,3 +73,24 @@ def test_tgs_container_and_private_capture_date_are_local(tmp_path):
     assert capture_date("2025:03:04 05:06:07", exif=True)["timezone_known"] is False
     assert capture_date("2025:03:04 05:06:07", "+02:00", exif=True)["date"].endswith("+02:00")
     assert capture_date("2025-02-31T10:20:30Z") is None
+
+
+def test_poster_requires_a_video_stream(tmp_path, monkeypatch):
+    source = tmp_path / "audio-only.mp4"
+    source.write_bytes(b"synthetic audio-only container")
+
+    class AudioStreams(SimpleNamespace):
+        def __len__(self):
+            return len(self.audio)
+
+    streams = AudioStreams(video=(), audio=(SimpleNamespace(codec_context=SimpleNamespace(name="aac")),))
+    container = SimpleNamespace(streams=streams, duration=1000000, metadata={})
+
+    @contextmanager
+    def open_audio(*_args, **_kwargs):
+        yield container, "audio/mp4"
+
+    monkeypatch.setattr(gge_video, "open_media", open_audio)
+    assert gge_video.inspect(source)["audio"] == ["aac"]
+    with pytest.raises(ValueError, match="poster_requires_video"):
+        gge_video.inspect(source, poster=True)

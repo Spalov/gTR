@@ -168,7 +168,10 @@ def test_real_tl_adapter_with_local_fake_client(bundle):
     assert isinstance(requests[4].media, types.InputMediaUploadedDocument)
     assert not requests[4].media.force_file
     assert requests[-2].media.force_file
-    assert all(r.file_name == r.media.file.name == f["wire_name"] for r, f in zip(requests[3:-1], bundle.data["media"]))
+    assert all(
+        request.file_name == request.media.file.name == item["wire_name"]
+        for request, item in zip(requests[3:-1], bundle.data["media"], strict=True)
+    )
 
 
 def test_telethon_error_classification():

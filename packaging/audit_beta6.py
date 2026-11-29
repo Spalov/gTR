@@ -28,7 +28,8 @@ def audit(path, source, patterns):
     app = {file.relative_to(ROOT).as_posix(): file for file in app_files()}
     names = set()
     with ZipFile(path) as archive:
-        assert archive.testzip() is None
+        if archive.testzip() is not None:
+            raise ValueError("Archive CRC check failed")
         for entry in archive.infolist():
             relative = entry.filename.removeprefix(prefix)
             lower = relative.casefold()

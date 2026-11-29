@@ -3,6 +3,8 @@
 #include <QCoreApplication>
 #include <QJsonDocument>
 
+#include <iostream>
+
 namespace {
 const QByteArray attachmentWait =
     R"({"v":2,"id":8,"event":"progress","stage":"upload_file_parts","done":0,"total":0,"wait_seconds":833})";
@@ -66,4 +68,11 @@ int main(int argc, char **argv) {
         return 6;
     if (!ServiceClientTest::transferDeadline())
         return 7;
+    if (!responseFrame(R"({"v":2,"id":8,"result":{},"event":"unknown"})").isEmpty()
+        || !responseFrame(R"({"v":2,"id":8,"result":{},"error":false})").isEmpty()
+        || !responseFrame(R"({"v":2,"id":8,"event":"progress","stage":"files","done":0.5,"total":2})").isEmpty()
+        || !responseFrame(R"({"v":2,"id":9007199254740992,"result":{}})").isEmpty()) {
+        std::cerr << "Invalid IPC response accepted\n";
+        return 8;
+    }
 }
